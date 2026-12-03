@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 
 SLOT_TEMPLATE     = os.getenv("SLOT_TEMPLATE_NAME", "appointment_reminder")
 FOLLOWUP_TEMPLATE = os.getenv("FOLLOWUP_TEMPLATE_NAME", "follow_up_reminder")
-TEMPLATE_LANG     = os.getenv("TEMPLATE_LANG", "en_US")
+TEMPLATE_LANG     = os.getenv("TEMPLATE_LANG", "en")
 
 
 # ---------------------------------------------------------------------------
@@ -53,6 +53,28 @@ def _fmt_time(t) -> str:
     if hasattr(t, "strftime"):
         return t.strftime("%I:%M %p").lstrip("0")
     return str(t)
+
+
+# Columns that may hold the follow-up appointment date in followup_offers.
+# The query uses SELECT f.*, so whichever of these exists arrives on the row.
+FOLLOWUP_DATE_KEYS = (
+    "follow_up_date", "followup_date", "follow_up_on", "followup_on",
+    "offer_date", "offered_date", "scheduled_date", "appointment_date",
+    "valid_until", "valid_to", "expires_at",
+)
+
+
+def _followup_date(row: dict) -> str:
+    """Formatted date for the follow-up reminder's {{4}} variable."""
+    for key in FOLLOWUP_DATE_KEYS:
+        value = row.get(key)
+        if value:
+            return _fmt_date(value)
+    logger.warning(
+        "Follow-up offer %s has no date column — tried: %s",
+        row.get("offer_id"), ", ".join(FOLLOWUP_DATE_KEYS),
+    )
+    return "—"
 
 
 def _send_template(phone: str, template: str, params: list[str],
@@ -117,12 +139,14 @@ def _process_followup_reminders(conn) -> tuple[int, int, int]:
             row.get("patient_name") or "the patient",
             row.get("doctor_name") or "",
             row.get("department") or "",
+            _followup_date(row),
         ]
 
         if _send_template(phone, FOLLOWUP_TEMPLATE, params,
                           "followup {}:{}".format(row.get("patient_name"), row.get("offer_id")),
                           row):
-            mark_followup_reminded(conn, row["patient_id"], row["encounter_id"])
+            mark_followup_reminded(conn, row["patient_id"],
+                                   row.get("encounter_id") or row["offer_id"])
             sent += 1
         else:
             failed += 1

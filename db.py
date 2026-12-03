@@ -99,10 +99,7 @@ def mark_slot_reminded(conn, patient_id, reminder_date) -> None:
 
 _FOLLOWUP_QUERY = """
     SELECT
-        f.offer_id,
-        f.hospital_id,
-        f.department,
-        f.patient_id,
+        f.*,
         p.name                AS patient_name,
         p.phone               AS patient_phone,
         p.requested_by_phone  AS requester_phone,
