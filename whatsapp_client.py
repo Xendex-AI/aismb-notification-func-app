@@ -9,6 +9,7 @@ This app only SENDS; inbound /webhook handling stays in the main app.
 import logging
 import os
 import re
+from dataclasses import dataclass
 
 import httpx
 
@@ -28,29 +29,60 @@ def _check_config() -> bool:
     return True
 
 
-def _post(payload: dict) -> bool:
-    """Send a payload to the Graph API. Returns True on HTTP 200."""
+@dataclass
+class SendResult:
+    ok: bool
+    wamid: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    retryable: bool = False
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+# Meta error codes worth retrying (rate limit / transient server side).
+_RETRYABLE_CODES = {"130429", "131056", "131016", "131000", "2"}
+
+
+def _post_detailed(payload: dict) -> SendResult:
+    """Send a payload to the Graph API and return the full outcome."""
     if not _check_config():
-        return False
+        return SendResult(False, error_code="NOT_CONFIGURED",
+                          error_message="PHONE_NUMBER_ID / ACCESS_TOKEN not configured")
     try:
         response = httpx.post(GRAPH_API_URL, headers=_HEADERS, json=payload, timeout=10.0)
     except Exception as exc:
         logger.error("WhatsApp API error: %s", exc)
-        return False
-
-    if response.status_code != 200:
-        logger.error("WhatsApp API failed (%s): %s", response.status_code, response.text)
-        return False
+        return SendResult(False, error_code="NETWORK", error_message=str(exc)[:500],
+                          retryable=True)
 
     try:
         body = response.json()
-        if body.get("messages"):
-            logger.info("WhatsApp accepted: %s", body)
-        elif body.get("error"):
-            logger.warning("WhatsApp 200 but error in body: %s", body)
     except Exception:
-        pass
-    return True
+        body = {}
+
+    if response.status_code != 200:
+        err = body.get("error", {}) if isinstance(body, dict) else {}
+        code = str(err.get("code", response.status_code))
+        logger.error("WhatsApp API failed (%s): %s", response.status_code, response.text)
+        return SendResult(
+            False, error_code=code,
+            error_message=(err.get("message") or response.text)[:500],
+            retryable=response.status_code >= 500 or code in _RETRYABLE_CODES,
+        )
+
+    messages = body.get("messages") if isinstance(body, dict) else None
+    if messages:
+        logger.info("WhatsApp accepted: %s", body)
+        return SendResult(True, wamid=messages[0].get("id"))
+    logger.warning("WhatsApp 200 but no message id in body: %s", body)
+    return SendResult(True)
+
+
+def _post(payload: dict) -> bool:
+    """Send a payload to the Graph API. Returns True on HTTP 200."""
+    return _post_detailed(payload).ok
 
 
 # -----------------------------------------------------------------------
@@ -76,14 +108,9 @@ def send_whatsapp(to_number: str, text: str) -> bool:
 # Template messages (production reminders — works outside 24h window)
 # -----------------------------------------------------------------------
 
-def send_whatsapp_template(to_number: str, template_name: str,
-                           language_code: str, parameters: list[str]) -> bool:
-    """Send a pre-approved WhatsApp template message.
-
-    parameters: ordered list of template variable values
-                ["Ramadevi", "Dr. Smith", "ORTHOPAEDICS", "10 Sep 2026", "10:30 AM"]
-    """
-    payload = {
+def _template_payload(to_number: str, template_name: str,
+                      language_code: str, parameters: list[str]) -> dict:
+    return {
         "messaging_product": "whatsapp",
         "recipient_type":    "individual",
         "to":                to_number,
@@ -97,4 +124,19 @@ def send_whatsapp_template(to_number: str, template_name: str,
             }],
         },
     }
-    return _post(payload)
+
+
+def send_template_detailed(to_number: str, template_name: str,
+                           language_code: str, parameters: list[str]) -> SendResult:
+    """Send a pre-approved template; returns wamid / error details."""
+    return _post_detailed(_template_payload(to_number, template_name, language_code, parameters))
+
+
+def send_whatsapp_template(to_number: str, template_name: str,
+                           language_code: str, parameters: list[str]) -> bool:
+    """Send a pre-approved WhatsApp template message. Returns True on success.
+
+    parameters: ordered list of template variable values
+                ["Ramadevi", "Dr. Smith", "ORTHOPAEDICS", "10 Sep 2026", "10:30 AM"]
+    """
+    return send_template_detailed(to_number, template_name, language_code, parameters).ok
