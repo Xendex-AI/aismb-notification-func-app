@@ -42,7 +42,7 @@ from db import (
     update_delivery_status,
     fetch_followup_reminders, mark_followup_reminded,
 )
-from reminders import parse_stages, due_stages, STAGE_OFFSETS, IST, _shift_out_of_quiet_hours
+from reminders import parse_stages, due_stages, stages_for_visit, STAGE_OFFSETS, IST, _shift_out_of_quiet_hours
 from templates import CATALOG, LAB_STAGE_TEMPLATE, build_params
 from whatsapp_client import send_whatsapp, send_whatsapp_template, send_template_detailed
 
@@ -214,7 +214,10 @@ def _process_visits(conn, visits: list[dict], visit_type: str, stages: list[str]
     if hospitals:
         visits = [v for v in visits if (v.get("hospital_id") or "") in hospitals]
     try:
-        logged = fetch_logged_stages(conn, visit_type, [v["visit_id"] for v in visits])
+        logged = fetch_logged_stages(
+            conn, visit_type, [v["visit_id"] for v in visits],
+            {v["visit_id"]: v["start_at"] for v in visits},
+        )
     except Exception:
         if not TEST_MODE:
             raise
@@ -224,9 +227,10 @@ def _process_visits(conn, visits: list[dict], visit_type: str, stages: list[str]
 
     for visit in visits:
         try:
-            if TEST_MODE:
-                _log_schedule(visit, stages, now)
-            decision = due_stages(now, visit["start_at"], stages,
+            visit_stages = stages_for_visit(stages, visit_type, visit.get("booking_mode"))
+            if TEST_MODE and visit_stages:
+                _log_schedule(visit, visit_stages, now)
+            decision = due_stages(now, visit["start_at"], visit_stages,
                                   logged.get(visit["visit_id"], {}), GRACE, MAX_ATTEMPTS)
             for stage in ([] if TEST_MODE else decision.skip):
                 record_skipped(conn, visit, stage, "superseded by a more imminent stage")

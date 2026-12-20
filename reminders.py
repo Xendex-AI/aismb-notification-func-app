@@ -29,6 +29,13 @@ def parse_stages(spec: str) -> list[str]:
     return sorted(set(keys), key=lambda k: STAGE_OFFSETS[k], reverse=True)
 
 
+def stages_for_visit(stages: list[str], visit_type: str, booking_mode: str | None) -> list[str]:
+    """Token doctor bookings have no scheduled time, so only D1 (day-before) applies."""
+    if visit_type == "DOCTOR" and (booking_mode or "").upper() == "TOKEN":
+        return [s for s in stages if s == "D1"]
+    return stages
+
+
 def _shift_out_of_quiet_hours(ts: datetime) -> datetime:
     """Move a send time that falls in quiet hours (IST) to the next 08:00."""
     local = ts.astimezone(IST)

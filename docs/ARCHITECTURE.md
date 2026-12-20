@@ -145,7 +145,8 @@ RLS policies require.
 | Table | Access | Used for |
 |-------|--------|----------|
 | `appointments` | read | Doctor and lab visits (`appointment_type = 'DOCTOR'` or `'LAB'`, `status = 'SCHEDULED'`) |
-| `slots` | read | Doctor visit start time (`appointment_date + start_time`). Only slot-booked visits; TOKEN-mode bookings have no scheduled time and cannot be reminded by clock |
+| `slots` | read | Doctor visit start time (`appointment_date + start_time`) for slot-booked visits |
+| `doctor_sessions` | read | Token-mode doctor bookings: session start on the appointment date anchors their day-before (D1) reminder; fallback is 09:00 IST on the appointment date |
 | `patients` | read | Name and phone |
 | `doctors` | read | Doctor name |
 | `hospitals` | read | Facility name, address, city |
@@ -257,7 +258,7 @@ removes its own rows when finished.
 
 ## 12. Known limitations
 
-- TOKEN-mode doctor bookings have no scheduled time and are not reminded by clock.
+- TOKEN-mode doctor bookings have no scheduled time; they receive only the day-before D1 reminder (anchored to `slot_time`, else the session start on the appointment date, else 09:00 IST), never H2/H1/M30.
 - Follow-up flow depends on `followup_offers`, which is not in every database, and has no timing logic.
 - Lab reminders need approved lab templates and a location variable for best results.
 - One DB connection per run, no pooling; adequate at current volume.

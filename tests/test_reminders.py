@@ -1,7 +1,7 @@
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from reminders import IST, due_stages, parse_stages
+from reminders import IST, due_stages, parse_stages, stages_for_visit
 
 GRACE = timedelta(minutes=20)
 UTC = timezone.utc
@@ -82,6 +82,24 @@ class DueStages(unittest.TestCase):
         # 10:30 IST == 05:00 UTC; D1 window is 05:00 UTC the day before.
         now = datetime(2026, 12, 4, 5, 2, tzinfo=UTC)
         self.assertEqual(due_stages(now, self.start, ["D1"], {}, GRACE).send, "D1")
+
+
+class TokenStages(unittest.TestCase):
+    def test_token_doctor_only_d1(self):
+        self.assertEqual(stages_for_visit(["D1", "H2", "H1", "M30"], "DOCTOR", "TOKEN"), ["D1"])
+        self.assertEqual(stages_for_visit(["H2", "H1"], "DOCTOR", "TOKEN"), [])
+
+    def test_slot_and_lab_keep_all_stages(self):
+        self.assertEqual(stages_for_visit(["D1", "H2"], "DOCTOR", "SLOT"), ["D1", "H2"])
+        self.assertEqual(stages_for_visit(["D1", "H2"], "DOCTOR", None), ["D1", "H2"])
+        self.assertEqual(stages_for_visit(["D1", "H2"], "LAB", "TOKEN"), ["D1", "H2"])
+
+    def test_token_d1_fires_day_before_and_h2_does_not(self):
+        start = ist(2026, 12, 23, 9, 0)
+        stages = stages_for_visit(["D1", "H2", "H1", "M30"], "DOCTOR", "TOKEN")
+        self.assertEqual(due_stages(ist(2026, 12, 22, 9, 1), start, stages, {}, GRACE).send, "D1")
+        # H2 two hours before would be eligible for a slot visit, but token gets only D1.
+        self.assertIsNone(due_stages(ist(2026, 12, 23, 7, 1), start, stages, {}, GRACE).send)
 
 
 if __name__ == "__main__":
