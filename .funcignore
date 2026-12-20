@@ -4,7 +4,14 @@ obj
 local.settings.json
 .env
 .venv
-__pycache__
+.venv/
+.venv/**
+**/__pycache__/**
 *.py[cod]
 .python_packages
+node_modules
+node_modules/
+*.zip
+tests
+tools
 notification-func-app.code-workspace

@@ -31,34 +31,52 @@ def get_connection():
 # Upcoming visits (doctor + lab) and the reminder_log audit / dedup table
 # ---------------------------------------------------------------------------
 
-# Upcoming SCHEDULED slot-booked consultations (TOKEN-mode bookings have no
-# scheduled time, so they cannot be reminded by clock). Duplicates are NOT filtered here:
-# reminder_log's UNIQUE (visit_type, visit_id, stage) is the single guard.
+# Upcoming SCHEDULED consultations (slot bookings use slots.start_time; TOKEN
+# bookings have no slot, so they are anchored to a time on their appointment
+# date and only receive the day-before D1 reminder). Duplicates are NOT filtered
+# here: reminder_log's UNIQUE (visit_type, visit_id, stage) is the single guard.
 _DOCTOR_QUERY = """
-    SELECT
-        a.appointment_id::text AS visit_id,
-        a.patient_id::text     AS patient_id,
-        a.hospital_id,
-        a.department,
-        ((a.appointment_date + s.start_time) AT TIME ZONE 'Asia/Kolkata') AS start_at,
-        p.name                AS patient_name,
-        d.name                AS doctor_name,
-        h.name                AS facility_name,
-        concat_ws(', ', NULLIF(h.address, ''), NULLIF(h.city, '')) AS facility_location,
-        CASE
-            WHEN p.relation_to_requester = 'self' THEN p.phone
-            ELSE p.requested_by_phone
-        END AS send_to_phone
-    FROM appointments a
-    JOIN slots s     ON s.slot_id     = a.slot_id
-    JOIN patients p  ON p.patient_id  = a.patient_id
-    JOIN doctors d   ON d.doctor_id   = a.doctor_id
-                  AND d.hospital_id  = a.hospital_id
-    JOIN hospitals h ON h.hospital_id = a.hospital_id
-    WHERE a.status = 'SCHEDULED'
-      AND a.appointment_type = 'DOCTOR'
-      AND ((a.appointment_date + s.start_time) AT TIME ZONE 'Asia/Kolkata')
-          BETWEEN %(now)s AND %(now)s + %(horizon)s::interval
+    WITH doctor_visits AS (
+        SELECT
+            a.appointment_id::text AS visit_id,
+            a.patient_id::text     AS patient_id,
+            a.hospital_id,
+            a.department,
+            a.booking_mode,
+            a.token_number,
+            a.token_type,
+            CASE
+                WHEN a.booking_mode = 'TOKEN' THEN
+                    CASE
+                        WHEN a.slot_time IS NOT NULL
+                            THEN ((a.appointment_date + a.slot_time) AT TIME ZONE 'Asia/Kolkata')
+                        WHEN ds.started_at IS NOT NULL
+                             AND (ds.started_at AT TIME ZONE 'Asia/Kolkata')::date = a.appointment_date
+                            THEN ds.started_at
+                        ELSE ((a.appointment_date + TIME '09:00') AT TIME ZONE 'Asia/Kolkata')
+                    END
+                ELSE ((a.appointment_date + s.start_time) AT TIME ZONE 'Asia/Kolkata')
+            END AS start_at,
+            p.name                AS patient_name,
+            d.name                AS doctor_name,
+            h.name                AS facility_name,
+            concat_ws(', ', NULLIF(h.address, ''), NULLIF(h.city, '')) AS facility_location,
+            CASE
+                WHEN p.relation_to_requester = 'self' THEN p.phone
+                ELSE p.requested_by_phone
+            END AS send_to_phone
+        FROM appointments a
+        LEFT JOIN slots s            ON s.slot_id = a.slot_id
+        LEFT JOIN doctor_sessions ds ON ds.session_id = a.session_id
+        JOIN patients p  ON p.patient_id  = a.patient_id
+        JOIN doctors d   ON d.doctor_id   = a.doctor_id
+                        AND d.hospital_id  = a.hospital_id
+        JOIN hospitals h ON h.hospital_id = a.hospital_id
+        WHERE a.status = 'SCHEDULED'
+          AND a.appointment_type = 'DOCTOR'
+    )
+    SELECT * FROM doctor_visits
+    WHERE start_at BETWEEN %(now)s AND %(now)s + %(horizon)s::interval
     ORDER BY start_at
 """
 
@@ -111,18 +129,28 @@ def fetch_lab_visits(conn, horizon_hours: int, now: datetime) -> list[dict] | No
     return rows
 
 
-def fetch_logged_stages(conn, visit_type: str, visit_ids: list[str]) -> dict[str, dict[str, dict]]:
-    """visit_id -> stage -> {status, attempts, retryable} for existing log rows."""
+def fetch_logged_stages(conn, visit_type: str, visit_ids: list[str],
+                        starts: dict[str, object] | None = None) -> dict[str, dict[str, dict]]:
+    """visit_id -> stage -> {status, attempts, retryable} for existing log rows.
+
+    When ``starts`` (visit_id -> current visit start_at) is supplied, rows whose
+    ``scheduled_for`` belongs to an earlier schedule of the same visit are ignored,
+    so rescheduling an appointment does not permanently suppress its reminders.
+    """
     if not visit_ids:
         return {}
     rows = _fetch(
         conn,
-        "SELECT visit_id, stage, status, attempts, retryable FROM reminder_log "
+        "SELECT visit_id, stage, status, attempts, retryable, scheduled_for FROM reminder_log "
         "WHERE visit_type = %(t)s AND visit_id = ANY(%(ids)s)",
         {"t": visit_type, "ids": visit_ids},
     )
     out: dict[str, dict[str, dict]] = {}
     for r in rows:
+        if starts is not None:
+            start = starts.get(r["visit_id"])
+            if start is not None and r["scheduled_for"] != start:
+                continue
         out.setdefault(r["visit_id"], {})[r["stage"]] = {
             "status": r["status"], "attempts": r["attempts"], "retryable": r["retryable"],
         }
@@ -134,7 +162,8 @@ def claim_reminder(conn, visit: dict, stage: str, template: str, lang: str,
     """Claim (visit, stage) BEFORE sending. Returns reminder_id if this caller
     won the claim, else None (already sent / being sent / retries exhausted).
 
-    A FAILED, retryable row with attempts left can be claimed again.
+    A FAILED, retryable row with attempts left can be claimed again. A row from an
+    earlier schedule (different scheduled_for) is reset and reused.
     """
     with conn.cursor() as cur:
         cur.execute(
@@ -146,15 +175,50 @@ def claim_reminder(conn, visit: dict, stage: str, template: str, lang: str,
                     %(tpl)s, %(lang)s, %(params)s, 'PENDING', 1, %(start)s)
             ON CONFLICT (visit_type, visit_id, stage) DO UPDATE
                SET status = 'PENDING',
-                   attempts = reminder_log.attempts + 1,
+                   attempts = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN 1 ELSE reminder_log.attempts + 1
+                   END,
+                   patient_id = EXCLUDED.patient_id,
+                   hospital_id = EXCLUDED.hospital_id,
                    to_phone = EXCLUDED.to_phone,
                    template_name = EXCLUDED.template_name,
                    template_lang = EXCLUDED.template_lang,
                    params = EXCLUDED.params,
+                   scheduled_for = EXCLUDED.scheduled_for,
+                   retryable = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN false ELSE reminder_log.retryable
+                   END,
+                   wa_message_id = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN NULL ELSE reminder_log.wa_message_id
+                   END,
+                   sent_at = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN NULL ELSE reminder_log.sent_at
+                   END,
+                   delivered_at = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN NULL ELSE reminder_log.delivered_at
+                   END,
+                   read_at = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN NULL ELSE reminder_log.read_at
+                   END,
+                   error_code = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN NULL ELSE reminder_log.error_code
+                   END,
+                   error_message = CASE
+                       WHEN reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
+                       THEN NULL ELSE reminder_log.error_message
+                   END,
                    updated_at = now()
-             WHERE reminder_log.status = 'FAILED'
-               AND reminder_log.retryable
-               AND reminder_log.attempts < %(max)s
+             WHERE (reminder_log.status = 'FAILED'
+                    AND reminder_log.retryable
+                    AND reminder_log.attempts < %(max)s)
+                OR reminder_log.scheduled_for IS DISTINCT FROM EXCLUDED.scheduled_for
             RETURNING reminder_id
             """,
             {
